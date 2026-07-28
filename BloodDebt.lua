@@ -1223,7 +1223,14 @@ do
 	end)
 end
 
+local LANG_PAIRS = {}
+local LANG_ORDER = {}
+
 local function T(en, es)
+	if LANG_PAIRS[en] == nil then
+		LANG_PAIRS[en] = es
+		table.insert(LANG_ORDER, en)
+	end
 	if LOCALE == "es" then return es end
 	return en
 end
@@ -1238,6 +1245,75 @@ local Window = Rayfield:CreateWindow({
 	ConfigurationSaving = { Enabled = true, FolderName = "BloodDebt", FileName = "BD_Config" },
 	KeySystem = false,
 })
+
+local function guiRoots()
+	local roots = {}
+	pcall(function()
+		if typeof(gethui) == "function" then table.insert(roots, gethui()) end
+	end)
+	pcall(function() table.insert(roots, game:GetService("CoreGui")) end)
+	pcall(function()
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if pg then table.insert(roots, pg) end
+	end)
+	return roots
+end
+
+local function rayfieldGui()
+	for _, root in ipairs(guiRoots()) do
+		local ok, g = pcall(function() return root:FindFirstChild("Rayfield") end)
+		if ok and g then return g end
+	end
+	for _, root in ipairs(guiRoots()) do
+		local ok, kids = pcall(function() return root:GetChildren() end)
+		if ok and kids then
+			for _, k in ipairs(kids) do
+				local main = k:IsA("ScreenGui") and k:FindFirstChild("Main")
+				if main and main:FindFirstChild("Elements") then return k end
+			end
+		end
+	end
+	return nil
+end
+
+local function retranslate()
+	local gui = rayfieldGui()
+	if not gui then return 0 end
+	local swap = {}
+	for _, en in ipairs(LANG_ORDER) do
+		local es = LANG_PAIRS[en]
+		if type(es) == "string" and es ~= en then
+			if LOCALE == "es" then swap[en] = es else swap[es] = en end
+		end
+	end
+	local changed = 0
+	for _, d in ipairs(gui:GetDescendants()) do
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			local repl = swap[d.Text]
+			if repl then
+				d.Text = repl
+				changed = changed + 1
+			end
+		end
+	end
+	return changed
+end
+
+local function setLanguage(code)
+	if code ~= "en" and code ~= "es" then return end
+	if code == LOCALE then return end
+	LOCALE = code
+	pcall(function()
+		if typeof(writefile) == "function" then writefile("BloodDebt_lang.txt", code) end
+	end)
+	local changed = retranslate()
+	Rayfield:Notify({
+		Title = T("Language", "Idioma"),
+		Content = T("Interface switched to English.", "Interfaz cambiada a espanol.")
+			.. (" (%d)"):format(changed),
+		Duration = 4,
+	})
+end
 
 local TabESP = Window:CreateTab("ESP", 4483362458)
 TabESP:CreateToggle({ Name = T("ESP Enabled", "ESP activado"), CurrentValue = CFG.ESP, Flag = "esp",
@@ -1316,16 +1392,7 @@ TabESP:CreateDropdown({ Name = T("Language", "Idioma"), Options = {"English", "E
 	CurrentOption = { LOCALE == "es" and "Espanol" or "English" }, Flag = "lang",
 	Callback = function(opt)
 		local pick = (typeof(opt) == "table") and opt[1] or opt
-		local code = (pick == "Espanol") and "es" or "en"
-		pcall(function()
-			if typeof(writefile) == "function" then writefile("BloodDebt_lang.txt", code) end
-		end)
-		Rayfield:Notify({
-			Title = T("Language saved", "Idioma guardado"),
-			Content = T("Re-execute the script to apply the new language.",
-				"Vuelve a ejecutar el script para aplicar el idioma."),
-			Duration = 6,
-		})
+		setLanguage((pick == "Espanol") and "es" or "en")
 	end })
 
 local TabRole = Window:CreateTab(T("Roles", "Roles"), 4483362458)
