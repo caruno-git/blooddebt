@@ -1033,8 +1033,8 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 
 local Window = Rayfield:CreateWindow({
 	Name = "Blood Debt — ESP / Roles / Legit Aim",
-	LoadingTitle = "Blood Debt Suite",
-	LoadingSubtitle = "ESP + role detection + legit aim",
+	LoadingTitle = "Blood Debt Suite  |  by carunodev",
+	LoadingSubtitle = "ESP + role detection + legit aim  -  by carunodev",
 	ConfigurationSaving = { Enabled = true, FolderName = "BloodDebt", FileName = "BD_Config" },
 	KeySystem = false,
 })
@@ -1237,7 +1237,8 @@ TabAim:CreateKeybind({ Name = "Aim key", CurrentKeybind = "MouseButton2", HoldTo
 	end })
 
 Rayfield:Notify({
-	Title = "Blood Debt Suite loaded",
+	Title = "Blood Debt Suite loaded  |  by carunodev",
 	Content = "Hold RMB to aim. Debt roles resolve on weapon draw; TeamWar teams read instantly.",
+	Image = nil,
 	Duration = 6,
 })
