@@ -63,6 +63,12 @@ local CFG = {
 	AimJitter      = 0.35,
 	AimYOffset     = 0,
 	AimFirstPerson = true,
+
+	NoRecoil = false,
+	RecoilScale = 0,
+	NoRecoilPower = false,
+	NoFireAnims = false,
+	RecoilKey = Enum.KeyCode.B,
 }
 
 local KILLER_WEAPONS = {
@@ -1029,115 +1035,342 @@ RunService.RenderStepped:Connect(function(dt)
 	if not ok then warn("[BD] " .. tostring(err)) end
 end)
 
+local RECOIL_KEYS = { mult = true, recoilMult = true }
+local ANIM_KEYS = { fire = true, adsFire = true, Stockedfire = true }
+
+local recoilHooked = false
+local recoilOriginal = nil
+
+local function scaleValue(v, s)
+	if type(v) == "number" then return v * s end
+	if typeof(v) == "Vector3" then return v * s end
+	if typeof(v) == "Vector2" then return v * s end
+	return v
+end
+
+local function scalePower(t, s)
+	if type(t) ~= "table" then return scaleValue(t, s) end
+	local out = {}
+	for k, v in pairs(t) do
+		if type(v) == "table" then
+			local inner = {}
+			for k2, v2 in pairs(v) do inner[k2] = scaleValue(v2, s) end
+			out[k] = inner
+		else
+			out[k] = scaleValue(v, s)
+		end
+	end
+	return out
+end
+
+local function hookSharedLocal()
+	if recoilHooked then return true end
+	local ok, lib = pcall(function()
+		local rs = game:GetService("ReplicatedStorage")
+		local res = rs:WaitForChild("gun_res", 5)
+		if not res then return nil end
+		local libFolder = res:WaitForChild("lib", 5)
+		if not libFolder then return nil end
+		local mod = libFolder:WaitForChild("shared", 5)
+		if not mod then return nil end
+		return require(mod)
+	end)
+	if not ok or type(lib) ~= "table" or type(lib.getStat) ~= "function" then return false end
+
+	recoilOriginal = lib.getStat
+	lib.getStat = function(a, b, ...)
+		local res = recoilOriginal(a, b, ...)
+		local fine, patched = pcall(function()
+			if CFG.NoRecoil and type(b) == "string" then
+				if RECOIL_KEYS[b] and type(res) == "number" then
+					return res * CFG.RecoilScale
+				end
+				if CFG.NoRecoilPower and b == "power" then
+					return scalePower(res, CFG.RecoilScale)
+				end
+			end
+			if CFG.NoFireAnims and type(b) == "string" and ANIM_KEYS[b] then
+				return ""
+			end
+			return res
+		end)
+		if fine then return patched end
+		return res
+	end
+	recoilHooked = true
+	return true
+end
+
+local function weaponActors()
+	local list, seen = {}, {}
+	local function add(a)
+		if a and not seen[a] then seen[a] = true; table.insert(list, a) end
+	end
+	local function scan(container)
+		if not container then return end
+		local ok, kids = pcall(function() return container:GetDescendants() end)
+		if not ok then return end
+		for _, obj in ipairs(kids) do
+			if obj:IsA("Actor") then add(obj) end
+		end
+	end
+
+	scan(LocalPlayer.Character)
+	scan(LocalPlayer:FindFirstChildOfClass("Backpack"))
+
+	if typeof(getactors) == "function" then
+		local ok, actors = pcall(getactors)
+		if ok and type(actors) == "table" then
+			for _, a in ipairs(actors) do
+				if typeof(a) == "Instance" and a:IsA("Actor") then add(a) end
+			end
+		end
+	end
+
+	if #list == 0 then scan(Workspace) end
+	return list
+end
+
+local ACTOR_SOURCE = [==[
+local RECOIL_SCALE = %f
+local DISABLE_ANIMS = %s
+local POWER_TOO = %s
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ok, lib = pcall(function()
+	return require(ReplicatedStorage.gun_res.lib.shared)
+end)
+if ok and lib and lib.getStat then
+	if not _G._BD_oldGetStat then
+		_G._BD_oldGetStat = lib.getStat
+		lib.getStat = function(a, b, ...)
+			local res = _G._BD_oldGetStat(a, b, ...)
+			if type(b) == "string" then
+				if (b == "mult" or b == "recoilMult") and type(res) == "number" then
+					return res * _G._BD_RECOIL
+				end
+				if _G._BD_POWER and b == "power" and type(res) == "number" then
+					return res * _G._BD_RECOIL
+				end
+				if _G._BD_ANIMS and (b == "fire" or b == "adsFire" or b == "Stockedfire") then
+					return ""
+				end
+			end
+			return res
+		end
+	end
+	_G._BD_RECOIL = RECOIL_SCALE
+	_G._BD_ANIMS = DISABLE_ANIMS
+	_G._BD_POWER = POWER_TOO
+end
+]==]
+
+local function applyRecoil(silent)
+	local localOk = hookSharedLocal()
+	local scale = CFG.NoRecoil and CFG.RecoilScale or 1
+	local injected = 0
+
+	if typeof(runonactor) == "function" then
+		local src = string.format(ACTOR_SOURCE, scale,
+			tostring(CFG.NoRecoil and CFG.NoFireAnims or false),
+			tostring(CFG.NoRecoil and CFG.NoRecoilPower or false))
+		for _, actor in ipairs(weaponActors()) do
+			if actor.Parent then
+				local ok = pcall(runonactor, actor, src)
+				if ok then injected = injected + 1 end
+			end
+		end
+	end
+
+	if not silent then
+		print(("[BD] recoil %s | scale %.2f | local hook: %s | actors: %d")
+			:format(CFG.NoRecoil and "OFF" or "ON", scale, tostring(localOk), injected))
+		if not localOk and injected == 0 then
+			warn("[BD] gun_res.lib.shared not reachable and no actors patched - equip a weapon and retry")
+		end
+	end
+	return localOk, injected
+end
+
+UserInputService.InputBegan:Connect(function(input, gpe)
+	if gpe then return end
+	if input.KeyCode == CFG.RecoilKey then
+		CFG.NoRecoil = not CFG.NoRecoil
+		applyRecoil(false)
+	end
+end)
+
+LocalPlayer.CharacterAdded:Connect(function()
+	task.wait(1)
+	if CFG.NoRecoil then applyRecoil(true) end
+end)
+
+task.defer(function()
+	task.wait(1)
+	if CFG.NoRecoil then applyRecoil(true) end
+end)
+
+local LOCALE = "en"
+do
+	local ok, id = pcall(function()
+		return game:GetService("LocalizationService").RobloxLocaleId
+	end)
+	if ok and type(id) == "string" and id:sub(1, 2):lower() == "es" then LOCALE = "es" end
+	pcall(function()
+		if typeof(isfile) == "function" and typeof(readfile) == "function" and isfile("BloodDebt_lang.txt") then
+			local v = tostring(readfile("BloodDebt_lang.txt")):gsub("%s", ""):lower()
+			if v == "en" or v == "es" then LOCALE = v end
+		end
+	end)
+end
+
+local function T(en, es)
+	if LOCALE == "es" then return es end
+	return en
+end
+
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 
 local Window = Rayfield:CreateWindow({
-	Name = "Blood Debt — ESP / Roles / Legit Aim",
+	Name = T("Blood Debt \u{2014} ESP / Roles / Legit Aim", "Blood Debt \u{2014} ESP / Roles / Aim Legit"),
 	LoadingTitle = "Blood Debt Suite  |  by carunodev",
-	LoadingSubtitle = "ESP + role detection + legit aim  -  by carunodev",
+	LoadingSubtitle = T("ESP + role detection + legit aim  -  by carunodev",
+		"ESP + deteccion de roles + aim legit  -  by carunodev"),
 	ConfigurationSaving = { Enabled = true, FolderName = "BloodDebt", FileName = "BD_Config" },
 	KeySystem = false,
 })
 
 local TabESP = Window:CreateTab("ESP", 4483362458)
-TabESP:CreateToggle({ Name = "ESP Enabled", CurrentValue = CFG.ESP, Flag = "esp",
+TabESP:CreateToggle({ Name = T("ESP Enabled", "ESP activado"), CurrentValue = CFG.ESP, Flag = "esp",
 	Callback = function(v) CFG.ESP = v end })
-TabESP:CreateToggle({ Name = "Boxes", CurrentValue = CFG.ESPBox, Flag = "espbox",
+TabESP:CreateToggle({ Name = T("Boxes", "Cajas"), CurrentValue = CFG.ESPBox, Flag = "espbox",
 	Callback = function(v) CFG.ESPBox = v end })
-TabESP:CreateToggle({ Name = "Names", CurrentValue = CFG.ESPName, Flag = "espname",
+TabESP:CreateToggle({ Name = T("Names", "Nombres"), CurrentValue = CFG.ESPName, Flag = "espname",
 	Callback = function(v) CFG.ESPName = v end })
-TabESP:CreateToggle({ Name = "Distance", CurrentValue = CFG.ESPDistance, Flag = "espdist",
+TabESP:CreateToggle({ Name = T("Distance", "Distancia"), CurrentValue = CFG.ESPDistance, Flag = "espdist",
 	Callback = function(v) CFG.ESPDistance = v end })
-TabESP:CreateToggle({ Name = "Health bar", CurrentValue = CFG.ESPHealth, Flag = "esphp",
+TabESP:CreateToggle({ Name = T("Health bar", "Barra de vida"), CurrentValue = CFG.ESPHealth, Flag = "esphp",
 	Callback = function(v) CFG.ESPHealth = v end })
-TabESP:CreateToggle({ Name = "Tracers", CurrentValue = CFG.ESPTracer, Flag = "esptracer",
+TabESP:CreateToggle({ Name = T("Tracers", "Trazadores"), CurrentValue = CFG.ESPTracer, Flag = "esptracer",
 	Callback = function(v) CFG.ESPTracer = v end })
-TabESP:CreateToggle({ Name = "Hide teammates (TeamWar)", CurrentValue = CFG.ESPTeamCheck, Flag = "espteam",
+TabESP:CreateToggle({ Name = T("Hide teammates (TeamWar)", "Ocultar companeros (TeamWar)"),
+	CurrentValue = CFG.ESPTeamCheck, Flag = "espteam",
 	Callback = function(v) CFG.ESPTeamCheck = v end })
-TabESP:CreateSlider({ Name = "Max distance", Range = {100, 2000}, Increment = 50, Suffix = "m",
+TabESP:CreateSlider({ Name = T("Max distance", "Distancia maxima"), Range = {100, 2000}, Increment = 50, Suffix = "m",
 	CurrentValue = CFG.ESPMaxDist, Flag = "espmaxdist",
 	Callback = function(v) CFG.ESPMaxDist = v end })
 
-TabESP:CreateSection("Dropped weapons")
-TabESP:CreateParagraph({ Title = "Ground guns", Content =
+TabESP:CreateSection(T("Dropped weapons", "Armas en el suelo"))
+TabESP:CreateParagraph({ Title = T("Ground guns", "Armas tiradas"), Content = T(
 	"Scans Workspace for weapon models that are not parented to a character and " ..
 	"tags them with the role that weapon belongs to. A dropped Killer gun means a " ..
-	"Killer died or was disarmed there." })
-TabESP:CreateToggle({ Name = "Dropped weapon ESP", CurrentValue = CFG.DropESP, Flag = "dropesp",
+	"Killer died or was disarmed there.",
+	"Busca en Workspace modelos de armas que no pertenecen a ningun personaje y les " ..
+	"pone el rol al que pertenece esa arma. Un arma de Killer tirada significa que un " ..
+	"Killer murio o fue desarmado ahi.") })
+TabESP:CreateToggle({ Name = T("Dropped weapon ESP", "ESP de armas tiradas"), CurrentValue = CFG.DropESP, Flag = "dropesp",
 	Callback = function(v)
 		CFG.DropESP = v
 		if not v then for inst in pairs(DropObjects) do removeDropESP(inst) end end
 	end })
-TabESP:CreateToggle({ Name = "Highlight dropped guns", CurrentValue = CFG.DropHighlight, Flag = "drophl",
+TabESP:CreateToggle({ Name = T("Highlight dropped guns", "Resaltar armas tiradas"), CurrentValue = CFG.DropHighlight, Flag = "drophl",
 	Callback = function(v) CFG.DropHighlight = v end })
-TabESP:CreateSlider({ Name = "Dropped: max distance", Range = {50, 800}, Increment = 25, Suffix = "m",
+TabESP:CreateSlider({ Name = T("Dropped: max distance", "Tiradas: distancia maxima"), Range = {50, 800}, Increment = 25, Suffix = "m",
 	CurrentValue = CFG.DropMaxDist, Flag = "dropdist",
 	Callback = function(v) CFG.DropMaxDist = v end })
-TabESP:CreateSlider({ Name = "Dropped: ignore closer than", Range = {0, 30}, Increment = 1, Suffix = "m",
+TabESP:CreateSlider({ Name = T("Dropped: ignore closer than", "Tiradas: ignorar mas cerca de"), Range = {0, 30}, Increment = 1, Suffix = "m",
 	CurrentValue = CFG.DropMinDist, Flag = "dropmindist",
 	Callback = function(v) CFG.DropMinDist = v end })
-TabESP:CreateSlider({ Name = "Dropped: rescan interval", Range = {0.5, 5}, Increment = 0.5, Suffix = "s",
+TabESP:CreateSlider({ Name = T("Dropped: rescan interval", "Tiradas: intervalo de escaneo"), Range = {0.5, 5}, Increment = 0.5, Suffix = "s",
 	CurrentValue = CFG.DropScanRate, Flag = "droprate",
 	Callback = function(v) CFG.DropScanRate = v end })
 
-TabESP:CreateSection("Display / Resolution")
-TabESP:CreateParagraph({ Title = "Resolution handling", Content =
+TabESP:CreateSection(T("Display / Resolution", "Pantalla / Resolucion"))
+TabESP:CreateParagraph({ Title = T("Resolution handling", "Manejo de resolucion"), Content = T(
 	"Every size is written in 1080p pixels and multiplied by ViewportSize.Y / 1080, " ..
 	"so the overlay covers the same share of the screen at 640x480 and at 4K. " ..
 	"Model = highlight + nameplate welded to the rig. Screen = 2D boxes drawn with " ..
 	"a ScreenGui, which shares the coordinate space of WorldToViewportPoint, so it " ..
-	"cannot drift either. Use the scale slider only if you want it bigger/smaller." })
-TabESP:CreateDropdown({ Name = "ESP render mode", Options = {"Model", "Screen"},
+	"cannot drift either. Use the scale slider only if you want it bigger/smaller.",
+	"Todos los tamanos estan en pixeles de 1080p y se multiplican por ViewportSize.Y / 1080, " ..
+	"asi que el overlay ocupa la misma parte de la pantalla en 640x480 y en 4K. " ..
+	"Model = resaltado + placa pegada al personaje. Screen = cajas 2D dibujadas con " ..
+	"ScreenGui, que usa el mismo espacio de coordenadas que WorldToViewportPoint, asi que " ..
+	"tampoco se desplaza. Usa el slider solo si lo quieres mas grande o mas pequeno.") })
+TabESP:CreateDropdown({ Name = T("ESP render mode", "Modo de render del ESP"), Options = {"Model", "Screen"},
 	CurrentOption = { CFG.ESPMode }, Flag = "espmode",
 	Callback = function(opt)
 		CFG.ESPMode = (typeof(opt) == "table") and opt[1] or opt
 		for _, p in ipairs(Players:GetPlayers()) do hideESP(p) end
 	end })
-TabESP:CreateSlider({ Name = "Global scale (1 = reference)", Range = {0.5, 2.5}, Increment = 0.05,
+TabESP:CreateSlider({ Name = T("Global scale (1 = reference)", "Escala global (1 = referencia)"), Range = {0.5, 2.5}, Increment = 0.05,
 	CurrentValue = CFG.ESPTextScale, Flag = "esptextscale",
 	Callback = function(v) CFG.ESPTextScale = v end })
-TabESP:CreateButton({ Name = "Print screen metrics to console", Callback = function()
+TabESP:CreateButton({ Name = T("Print screen metrics to console", "Mostrar metricas de pantalla en consola"), Callback = function()
 	local vp = Camera.ViewportSize
 	print(("[BD] viewport %dx%d | scale factor %.3f | aim FOV %.1f px")
 		:format(vp.X, vp.Y, vp.Y / 1080, fovPixels()))
 end })
 
-local TabRole = Window:CreateTab("Roles", 4483362458)
-TabRole:CreateParagraph({ Title = "How it works", Content =
+TabESP:CreateSection(T("Language", "Idioma"))
+TabESP:CreateDropdown({ Name = T("Language", "Idioma"), Options = {"English", "Espanol"},
+	CurrentOption = { LOCALE == "es" and "Espanol" or "English" }, Flag = "lang",
+	Callback = function(opt)
+		local pick = (typeof(opt) == "table") and opt[1] or opt
+		local code = (pick == "Espanol") and "es" or "en"
+		pcall(function()
+			if typeof(writefile) == "function" then writefile("BloodDebt_lang.txt", code) end
+		end)
+		Rayfield:Notify({
+			Title = T("Language saved", "Idioma guardado"),
+			Content = T("Re-execute the script to apply the new language.",
+				"Vuelve a ejecutar el script para aplicar el idioma."),
+			Duration = 6,
+		})
+	end })
+
+local TabRole = Window:CreateTab(T("Roles", "Roles"), 4483362458)
+TabRole:CreateParagraph({ Title = T("How it works", "Como funciona"), Content = T(
 	"Killer and Vigilante weapon pools do not overlap in ShopData. "
 	.. "As soon as a player draws a gun, the tool name reveals the role. "
-	.. "78 Killer guns / 27 Vigilante guns are mapped." })
-TabRole:CreateToggle({ Name = "Role ESP", CurrentValue = CFG.RoleESP, Flag = "roleesp",
+	.. "78 Killer guns / 27 Vigilante guns are mapped.",
+	"Las listas de armas de Killer y Vigilante no se cruzan en ShopData. "
+	.. "En cuanto un jugador saca un arma, el nombre del Tool revela el rol. "
+	.. "Hay 78 armas de Killer y 27 de Vigilante mapeadas.") })
+TabRole:CreateToggle({ Name = T("Role ESP", "ESP de roles"), CurrentValue = CFG.RoleESP, Flag = "roleesp",
 	Callback = function(v) CFG.RoleESP = v end })
-TabRole:CreateToggle({ Name = "Auto-off in TeamWar / Shooter", CurrentValue = CFG.RoleAutoOff, Flag = "roleauto",
+TabRole:CreateToggle({ Name = T("Auto-off in TeamWar / Shooter", "Apagar solo en TeamWar / Shooter"), CurrentValue = CFG.RoleAutoOff, Flag = "roleauto",
 	Callback = function(v) CFG.RoleAutoOff = v end })
-TabRole:CreateToggle({ Name = "Off in Juggernaut rounds", CurrentValue = CFG.RoleJuggerOff, Flag = "rolejug",
+TabRole:CreateToggle({ Name = T("Off in Juggernaut rounds", "Apagado en rondas Juggernaut"), CurrentValue = CFG.RoleJuggerOff, Flag = "rolejug",
 	Callback = function(v) CFG.RoleJuggerOff = v end })
-TabRole:CreateToggle({ Name = "Remember role after holster", CurrentValue = CFG.RoleRemember, Flag = "rolemem",
+TabRole:CreateToggle({ Name = T("Remember role after holster", "Recordar rol al guardar el arma"), CurrentValue = CFG.RoleRemember, Flag = "rolemem",
 	Callback = function(v) CFG.RoleRemember = v end })
-TabRole:CreateToggle({ Name = "Log role to console", CurrentValue = CFG.RoleChatLog, Flag = "rolelog",
+TabRole:CreateToggle({ Name = T("Log role to console", "Registrar rol en consola"), CurrentValue = CFG.RoleChatLog, Flag = "rolelog",
 	Callback = function(v) CFG.RoleChatLog = v end })
-TabRole:CreateToggle({ Name = "Ignore picked-up guns", CurrentValue = not CFG.RoleTrustPickups, Flag = "rolepick",
+TabRole:CreateToggle({ Name = T("Ignore picked-up guns", "Ignorar armas recogidas"), CurrentValue = not CFG.RoleTrustPickups, Flag = "rolepick",
 	Callback = function(v) CFG.RoleTrustPickups = not v end })
-TabRole:CreateToggle({ Name = "Keep first detected role on conflict", CurrentValue = CFG.RoleKeepFirst, Flag = "rolefirst",
+TabRole:CreateToggle({ Name = T("Keep first detected role on conflict", "Mantener el primer rol detectado"), CurrentValue = CFG.RoleKeepFirst, Flag = "rolefirst",
 	Callback = function(v) CFG.RoleKeepFirst = v end })
-TabRole:CreateButton({ Name = "Clear role cache (new round)", Callback = clearRoles })
+TabRole:CreateButton({ Name = T("Clear role cache (new round)", "Limpiar cache de roles (ronda nueva)"), Callback = clearRoles })
 
-TabRole:CreateSection("Weapon table fixes")
-TabRole:CreateParagraph({ Title = "Manual overrides", Content =
+TabRole:CreateSection(T("Weapon table fixes", "Correcciones de la tabla de armas"))
+TabRole:CreateParagraph({ Title = T("Manual overrides", "Correcciones manuales"), Content = T(
 	"The weapon lists come from the game's ShopData (Weapons.Killer / Weapons.Vigilante). " ..
 	"If a gun is classified wrong in practice, type its exact in-game name, pick what it " ..
 	"really is, and press Apply. NEUTRAL means the gun proves nothing about the role. " ..
-	"Overrides are saved to a file and reloaded on next run." })
+	"Overrides are saved to a file and reloaded on next run.",
+	"Las listas salen del ShopData del juego (Weapons.Killer / Weapons.Vigilante). " ..
+	"Si un arma sale mal clasificada, escribe su nombre exacto del juego, elige lo que " ..
+	"realmente es y pulsa Aplicar. NEUTRAL significa que el arma no dice nada del rol. " ..
+	"Las correcciones se guardan en un archivo y se cargan la proxima vez.") })
 local overrideName = ""
 local overrideRole = "NEUTRAL"
-TabRole:CreateInput({ Name = "Weapon name", CurrentValue = "", PlaceholderText = "K1911 Threaded",
+TabRole:CreateInput({ Name = T("Weapon name", "Nombre del arma"), CurrentValue = "", PlaceholderText = "K1911 Threaded",
 	RemoveTextAfterFocusLost = false, Flag = "ovname",
 	Callback = function(txt) overrideName = txt or "" end })
-TabRole:CreateDropdown({ Name = "Classify as", Options = {"KILLER", "VIGILANTE", "NEUTRAL", "AUTO"},
+TabRole:CreateDropdown({ Name = T("Classify as", "Clasificar como"), Options = {"KILLER", "VIGILANTE", "NEUTRAL", "AUTO"},
 	CurrentOption = { "NEUTRAL" }, Flag = "ovrole",
 	Callback = function(opt) overrideRole = (typeof(opt) == "table") and opt[1] or opt end })
-TabRole:CreateButton({ Name = "Apply override", Callback = function()
+TabRole:CreateButton({ Name = T("Apply override", "Aplicar correccion"), Callback = function()
 	if setOverride(overrideName, overrideRole) then
 		clearRoles()
 		print(("[BD] override: %s -> %s"):format(overrideName, overrideRole))
@@ -1145,7 +1378,7 @@ TabRole:CreateButton({ Name = "Apply override", Callback = function()
 		warn("[BD] enter a weapon name first")
 	end
 end })
-TabRole:CreateButton({ Name = "Print overrides + weapon log", Callback = function()
+TabRole:CreateButton({ Name = T("Print overrides + weapon log", "Mostrar correcciones + registro de armas"), Callback = function()
 	print("[BD] active overrides:")
 	local any = false
 	for name, role in pairs(WEAPON_OVERRIDE) do
@@ -1158,32 +1391,35 @@ TabRole:CreateButton({ Name = "Print overrides + weapon log", Callback = functio
 		print(("   %s -> %s"):format(name, weaponToRole(name) or "unknown / neutral"))
 	end
 end })
-TabRole:CreateButton({ Name = "Reset all overrides", Callback = function()
+TabRole:CreateButton({ Name = T("Reset all overrides", "Borrar todas las correcciones"), Callback = function()
 	for k in pairs(WEAPON_OVERRIDE) do WEAPON_OVERRIDE[k] = nil end
 	saveOverrides()
 	clearRoles()
 	print("[BD] overrides cleared")
 end })
-TabRole:CreateToggle({ Name = "Log every weapon seen", CurrentValue = CFG.RoleWeaponLog, Flag = "rolewlog",
+TabRole:CreateToggle({ Name = T("Log every weapon seen", "Registrar cada arma vista"), CurrentValue = CFG.RoleWeaponLog, Flag = "rolewlog",
 	Callback = function(v)
 		CFG.RoleWeaponLog = v
 		if v then LoggedWeapons = {} end
 	end })
-TabRole:CreateToggle({ Name = "Fuzzy name matching (risky)", CurrentValue = CFG.RoleFuzzy, Flag = "rolefuzzy",
+TabRole:CreateToggle({ Name = T("Fuzzy name matching (risky)", "Coincidencia aproximada (arriesgado)"), CurrentValue = CFG.RoleFuzzy, Flag = "rolefuzzy",
 	Callback = function(v) CFG.RoleFuzzy = v end })
 
 TabRole:CreateSection("TeamWar / Shooter")
-TabRole:CreateParagraph({ Title = "Team detection", Content =
+TabRole:CreateParagraph({ Title = T("Team detection", "Deteccion de equipos"), Content = T(
 	"In TeamWar / Shooter rounds the server writes a \"Team\" attribute onto each "
 	.. "character (Attackers / Defenders / Detective). Roblox replicates attributes to "
-	.. "every client, so this reads straight off other players' characters — no remotes needed." })
-TabRole:CreateToggle({ Name = "Team ESP (Attackers/Defenders/Detective)", CurrentValue = CFG.TeamESP,
-	Flag = "teamesp", Callback = function(v) CFG.TeamESP = v end })
-TabRole:CreateToggle({ Name = "Color by team (ally green / enemy red)", CurrentValue = CFG.TeamColors,
-	Flag = "teamcolors", Callback = function(v) CFG.TeamColors = v end })
-TabRole:CreateToggle({ Name = "Aim: enemy team only", CurrentValue = CFG.TeamEnemyOnly,
-	Flag = "teamenemyonly", Callback = function(v) CFG.TeamEnemyOnly = v end })
-TabRole:CreateButton({ Name = "Dump teams to console", Callback = function()
+	.. "every client, so this reads straight off other players' characters \u{2014} no remotes needed.",
+	"En rondas TeamWar / Shooter el servidor escribe un atributo \"Team\" en cada "
+	.. "personaje (Attackers / Defenders / Detective). Roblox replica los atributos a "
+	.. "todos los clientes, asi que esto se lee directo de los personajes \u{2014} sin remotes.") })
+TabRole:CreateToggle({ Name = T("Team ESP (Attackers/Defenders/Detective)", "ESP de equipos (Attackers/Defenders/Detective)"),
+	CurrentValue = CFG.TeamESP, Flag = "teamesp", Callback = function(v) CFG.TeamESP = v end })
+TabRole:CreateToggle({ Name = T("Color by team (ally green / enemy red)", "Color por equipo (aliado verde / enemigo rojo)"),
+	CurrentValue = CFG.TeamColors, Flag = "teamcolors", Callback = function(v) CFG.TeamColors = v end })
+TabRole:CreateToggle({ Name = T("Aim: enemy team only", "Aim: solo equipo enemigo"),
+	CurrentValue = CFG.TeamEnemyOnly, Flag = "teamenemyonly", Callback = function(v) CFG.TeamEnemyOnly = v end })
+TabRole:CreateButton({ Name = T("Dump teams to console", "Volcar equipos en consola"), Callback = function()
 	local mine = myTeam() or "unknown"
 	print(("[TEAM] you = %s"):format(mine))
 	for _, p in ipairs(Players:GetPlayers()) do
@@ -1196,49 +1432,85 @@ TabRole:CreateButton({ Name = "Dump teams to console", Callback = function()
 	end
 end })
 
-local TabAim = Window:CreateTab("Legit Aim", 4483362458)
-TabAim:CreateToggle({ Name = "Aim Enabled", CurrentValue = CFG.AimEnabled, Flag = "aim",
+local TabAim = Window:CreateTab(T("Legit Aim", "Aim Legit"), 4483362458)
+TabAim:CreateToggle({ Name = T("Aim Enabled", "Aim activado"), CurrentValue = CFG.AimEnabled, Flag = "aim",
 	Callback = function(v) CFG.AimEnabled = v end })
-TabAim:CreateToggle({ Name = "Toggle mode (instead of hold)", CurrentValue = CFG.AimToggleMode, Flag = "aimtoggle",
+TabAim:CreateToggle({ Name = T("Toggle mode (instead of hold)", "Modo interruptor (en vez de mantener)"), CurrentValue = CFG.AimToggleMode, Flag = "aimtoggle",
 	Callback = function(v) CFG.AimToggleMode = v; aimToggled = false end })
-TabAim:CreateSlider({ Name = "FOV (px @1080p, auto-scaled)", Range = {10, 300}, Increment = 5, Suffix = "px",
+TabAim:CreateSlider({ Name = T("FOV (px @1080p, auto-scaled)", "FOV (px @1080p, autoescalado)"), Range = {10, 300}, Increment = 5, Suffix = "px",
 	CurrentValue = CFG.AimFOV, Flag = "aimfov",
 	Callback = function(v) CFG.AimFOV = v end })
-TabAim:CreateToggle({ Name = "Show FOV circle", CurrentValue = CFG.AimShowFOV, Flag = "aimfovshow",
+TabAim:CreateToggle({ Name = T("Show FOV circle", "Mostrar circulo de FOV"), CurrentValue = CFG.AimShowFOV, Flag = "aimfovshow",
 	Callback = function(v) CFG.AimShowFOV = v end })
-TabAim:CreateSlider({ Name = "Smoothing (lower = slower)", Range = {0.02, 1}, Increment = 0.02,
+TabAim:CreateSlider({ Name = T("Smoothing (lower = slower)", "Suavizado (menor = mas lento)"), Range = {0.02, 1}, Increment = 0.02,
 	CurrentValue = CFG.AimSmooth, Flag = "aimsmooth",
 	Callback = function(v) CFG.AimSmooth = v end })
-TabAim:CreateDropdown({ Name = "Hitbox", Options = {"Head", "Torso", "HumanoidRootPart"},
+TabAim:CreateDropdown({ Name = T("Hitbox", "Hitbox"), Options = {"Head", "Torso", "HumanoidRootPart"},
 	CurrentOption = { CFG.AimBone }, Flag = "aimbone",
 	Callback = function(opt) CFG.AimBone = (typeof(opt) == "table") and opt[1] or opt end })
-TabAim:CreateSlider({ Name = "Max distance", Range = {50, 1000}, Increment = 25, Suffix = "m",
+TabAim:CreateSlider({ Name = T("Max distance", "Distancia maxima"), Range = {50, 1000}, Increment = 25, Suffix = "m",
 	CurrentValue = CFG.AimMaxDist, Flag = "aimdist",
 	Callback = function(v) CFG.AimMaxDist = v end })
-TabAim:CreateToggle({ Name = "Wall check (visible only)", CurrentValue = CFG.AimWallCheck, Flag = "aimwall",
+TabAim:CreateToggle({ Name = T("Wall check (visible only)", "Chequeo de paredes (solo visibles)"), CurrentValue = CFG.AimWallCheck, Flag = "aimwall",
 	Callback = function(v) CFG.AimWallCheck = v end })
-TabAim:CreateToggle({ Name = "Sticky target", CurrentValue = CFG.AimSticky, Flag = "aimsticky",
+TabAim:CreateToggle({ Name = T("Sticky target", "Objetivo pegajoso"), CurrentValue = CFG.AimSticky, Flag = "aimsticky",
 	Callback = function(v) CFG.AimSticky = v end })
-TabAim:CreateToggle({ Name = "Only while holding a weapon", CurrentValue = CFG.AimOnlyArmed, Flag = "aimarmed",
+TabAim:CreateToggle({ Name = T("Only while holding a weapon", "Solo con un arma en mano"), CurrentValue = CFG.AimOnlyArmed, Flag = "aimarmed",
 	Callback = function(v) CFG.AimOnlyArmed = v end })
-TabAim:CreateToggle({ Name = "Humanize (micro jitter)", CurrentValue = CFG.AimHumanize, Flag = "aimhum",
+TabAim:CreateToggle({ Name = T("Humanize (micro jitter)", "Humanizar (micro temblor)"), CurrentValue = CFG.AimHumanize, Flag = "aimhum",
 	Callback = function(v) CFG.AimHumanize = v end })
-TabAim:CreateSlider({ Name = "Jitter (deg)", Range = {0, 2}, Increment = 0.05,
+TabAim:CreateSlider({ Name = T("Jitter (deg)", "Temblor (grados)"), Range = {0, 2}, Increment = 0.05,
 	CurrentValue = CFG.AimJitter, Flag = "aimjit",
 	Callback = function(v) CFG.AimJitter = v end })
-TabAim:CreateSlider({ Name = "Crosshair Y offset (- = higher)", Range = {-60, 60}, Increment = 1, Suffix = "px",
+TabAim:CreateSlider({ Name = T("Crosshair Y offset (- = higher)", "Desfase Y de la mira (- = mas arriba)"), Range = {-60, 60}, Increment = 1, Suffix = "px",
 	CurrentValue = CFG.AimYOffset, Flag = "aimyoff",
 	Callback = function(v) CFG.AimYOffset = v end })
-TabAim:CreateKeybind({ Name = "Aim key", CurrentKeybind = "MouseButton2", HoldToInteract = false,
+TabAim:CreateKeybind({ Name = T("Aim key", "Tecla de aim"), CurrentKeybind = "MouseButton2", HoldToInteract = false,
 	Flag = "aimkey",
 	Callback = function(key)
 		local kc = Enum.KeyCode[key]
 		if kc then CFG.AimKey = kc end
 	end })
 
+local TabWeap = Window:CreateTab(T("Weapons", "Armas"), 4483362458)
+TabWeap:CreateParagraph({ Title = T("No recoil", "Sin retroceso"), Content = T(
+	"Blood Debt guns read their stats through ReplicatedStorage.gun_res.lib.shared.getStat. " ..
+	"Recoil comes from recoil.mult and ads.recoilMult, so the hook multiplies those by the " ..
+	"scale below. The hook is applied in this VM and, if the executor exposes runonactor / " ..
+	"getactors, also inside every weapon Actor. Equip a weapon before pressing Apply.",
+	"Las armas de Blood Debt leen sus stats con ReplicatedStorage.gun_res.lib.shared.getStat. " ..
+	"El retroceso viene de recoil.mult y ads.recoilMult, asi que el hook los multiplica por la " ..
+	"escala de abajo. Se aplica en esta VM y, si el ejecutor tiene runonactor / getactors, " ..
+	"tambien dentro de cada Actor de arma. Equipa un arma antes de pulsar Aplicar.") })
+TabWeap:CreateToggle({ Name = T("No recoil", "Sin retroceso"), CurrentValue = CFG.NoRecoil, Flag = "norecoil",
+	Callback = function(v) CFG.NoRecoil = v; applyRecoil(false) end })
+TabWeap:CreateSlider({ Name = T("Recoil scale (0 = none, 1 = normal)", "Escala de retroceso (0 = nada, 1 = normal)"),
+	Range = {0, 1}, Increment = 0.05, CurrentValue = CFG.RecoilScale, Flag = "recoilscale",
+	Callback = function(v) CFG.RecoilScale = v; if CFG.NoRecoil then applyRecoil(true) end end })
+TabWeap:CreateToggle({ Name = T("Also scale recoil.power (risky)", "Tambien escalar recoil.power (arriesgado)"),
+	CurrentValue = CFG.NoRecoilPower, Flag = "norecoilpow",
+	Callback = function(v) CFG.NoRecoilPower = v; if CFG.NoRecoil then applyRecoil(true) end end })
+TabWeap:CreateToggle({ Name = T("Disable fire animations", "Desactivar animaciones de disparo"),
+	CurrentValue = CFG.NoFireAnims, Flag = "nofireanim",
+	Callback = function(v) CFG.NoFireAnims = v; if CFG.NoRecoil then applyRecoil(false) end end })
+TabWeap:CreateButton({ Name = T("Apply now", "Aplicar ahora"), Callback = function() applyRecoil(false) end })
+TabWeap:CreateKeybind({ Name = T("No recoil toggle key", "Tecla de sin retroceso"), CurrentKeybind = "B",
+	HoldToInteract = false, Flag = "recoilkey",
+	Callback = function(key)
+		local kc = Enum.KeyCode[key]
+		if kc then CFG.RecoilKey = kc end
+	end })
+TabWeap:CreateButton({ Name = T("Print weapon actors found", "Mostrar actores de armas encontrados"), Callback = function()
+	local list = weaponActors()
+	print(("[BD] actors found: %d | runonactor: %s | getactors: %s")
+		:format(#list, tostring(typeof(runonactor) == "function"), tostring(typeof(getactors) == "function")))
+	for _, a in ipairs(list) do print("   " .. a:GetFullName()) end
+end })
+
 Rayfield:Notify({
 	Title = "Blood Debt Suite loaded  |  by carunodev",
-	Content = "Hold RMB to aim. Debt roles resolve on weapon draw; TeamWar teams read instantly.",
+	Content = T("Hold RMB to aim. B toggles no recoil. Debt roles resolve on weapon draw; TeamWar teams read instantly.",
+		"Manten el clic derecho para apuntar. B activa el sin retroceso. Los roles se detectan al sacar el arma; los equipos de TeamWar se leen al instante."),
 	Image = nil,
 	Duration = 6,
 })
